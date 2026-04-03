@@ -1,0 +1,776 @@
+//@version=6
+strategy("10x Gold Scalping Strategy", shorttitle="10xScalp BT", overlay=true,
+  max_boxes_count=500, max_lines_count=500, max_labels_count=500,
+  initial_capital=10000, default_qty_type=strategy.percent_of_equity,
+  default_qty_value=2, commission_type=strategy.commission.cash_per_order,
+  commission_value=0, slippage=1, process_orders_on_close=false)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  ENUMS
+// ══════════════════════════════════════════════════════════════════════════════
+
+enum StrategyMode
+    liqSweepOB = "1: Liquidity Sweep + OB + IFVG"
+    trendSD    = "2: Trend + S/D + Breaker"
+    chochFVG   = "3: CHOCH + FVG + IFVG"
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  INPUTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+i_strategy   = input.enum(StrategyMode.liqSweepOB, "Strategy Mode",
+  tooltip="S1: HTF 15-30m, LTF 1-5m | S2: HTF 1H, LTF 5m | S3: HTF 1-4H, LTF 5-15m",
+  group="Strategy")
+i_entryType  = input.string("Market", "Entry Type", options=["Market", "Limit"],
+  group="Strategy")
+
+i_htf        = input.timeframe("30", "Higher Timeframe", group="Timeframes")
+i_swingLen   = input.int(5, "Swing Lookback", minval=2, maxval=50, group="Structure")
+i_atrMult    = input.float(1.5, "Large Candle ATR Mult", minval=0.5, maxval=5.0, step=0.1,
+  group="Structure")
+i_eqTol      = input.float(0.3, "Equal H/L ATR Tolerance", minval=0.1, maxval=2.0, step=0.1,
+  group="Structure")
+i_mitByClose = input.bool(false, "Mitigate Zones by Close (default: Wick)", group="Structure")
+
+i_riskPct    = input.float(2.0, "Risk % of Equity", minval=0.1, maxval=10.0, step=0.1,
+  group="Risk Management")
+i_maxTrades  = input.int(3, "Max Open Trades", minval=1, maxval=10,
+  group="Risk Management")
+
+i_showOB     = input.bool(true, "Show Order Blocks",     group="Visuals")
+i_showSD     = input.bool(true, "Show Supply/Demand",    group="Visuals")
+i_showFVG    = input.bool(false, "Show FVG",             group="Visuals")
+i_showIFVG   = input.bool(true, "Show IFVG",             group="Visuals")
+i_showBreaker = input.bool(true, "Show Breaker Blocks",  group="Visuals")
+i_showBOS    = input.bool(true, "Show BOS",              group="Visuals")
+i_showCHOCH  = input.bool(true, "Show CHOCH",            group="Visuals")
+i_showDash   = input.bool(true, "Show Dashboard",        group="Visuals")
+i_maxZones   = input.int(5, "Max Zones Per Type", minval=1, maxval=30, group="Visuals")
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  COLORS
+// ══════════════════════════════════════════════════════════════════════════════
+
+color C_OB_BULL     = color.new(color.teal, 78)
+color C_OB_BEAR     = color.new(color.red, 78)
+color C_SD_BULL     = color.new(color.blue, 78)
+color C_SD_BEAR     = color.new(color.purple, 78)
+color C_FVG_BULL    = color.new(color.green, 82)
+color C_FVG_BEAR    = color.new(color.maroon, 82)
+color C_IFVG_BULL   = color.new(color.lime, 72)
+color C_IFVG_BEAR   = color.new(color.fuchsia, 72)
+color C_BRK_BULL    = color.new(color.aqua, 72)
+color C_BRK_BEAR    = color.new(color.orange, 72)
+color C_BOS_BULL    = color.new(color.teal, 30)
+color C_BOS_BEAR    = color.new(color.red, 30)
+color C_CHOCH       = color.new(color.yellow, 20)
+color C_MITIGATED   = color.new(color.gray, 92)
+color C_DASH_BG     = color.new(color.black, 30)
+color C_DASH_HDR    = color.new(color.gray, 50)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  USER-DEFINED TYPES
+// ══════════════════════════════════════════════════════════════════════════════
+
+type Zone
+    float  top
+    float  bottom
+    int    leftBar
+    int    dir        = 0
+    bool   mitigated  = false
+    string ztype      = ""
+    box    bx         = na
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  UTILITIES
+// ══════════════════════════════════════════════════════════════════════════════
+
+mitHi = i_mitByClose ? close : high
+mitLo = i_mitByClose ? close : low
+
+method trimOld(array<Zone> self, int maxSize) =>
+    while self.size() > maxSize
+        z = self.shift()
+        if not na(z.bx)
+            z.bx.delete()
+
+priceInZone(float zt, float zb) =>
+    not na(zt) and not na(zb) and close <= zt and close >= zb
+
+findLastOpposite(int dir, int maxLook) =>
+    float _t = na
+    float _b = na
+    int   _bar = na
+    for i = 1 to maxLook
+        if dir == 1 and close[i] < open[i]
+            _t   := high[i]
+            _b   := low[i]
+            _bar := bar_index - i
+            break
+        if dir == -1 and close[i] > open[i]
+            _t   := high[i]
+            _b   := low[i]
+            _bar := bar_index - i
+            break
+    [_t, _b, _bar]
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  GLOBAL STATE
+// ══════════════════════════════════════════════════════════════════════════════
+
+atr14 = ta.atr(14)
+
+var array<Zone> obZones      = array.new<Zone>()
+var array<Zone> sdZones      = array.new<Zone>()
+var array<Zone> fvgZones     = array.new<Zone>()
+var array<Zone> ifvgZones    = array.new<Zone>()
+var array<Zone> breakerZones = array.new<Zone>()
+
+var int  totalIfvgCreated    = 0
+var int  totalBreakerCreated = 0
+var float latestIfvgTop      = na
+var float latestIfvgBot      = na
+var int   latestIfvgDir      = 0
+var float latestBreakerTop   = na
+var float latestBreakerBot   = na
+var int   latestBreakerDir   = 0
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CORE: SWING DETECTION (LTF)
+// ══════════════════════════════════════════════════════════════════════════════
+
+pivHi = ta.pivothigh(high, i_swingLen, i_swingLen)
+pivLo = ta.pivotlow(low, i_swingLen, i_swingLen)
+
+var float swHi    = na
+var float swLo    = na
+var int   swHiBar = na
+var int   swLoBar = na
+
+if not na(pivHi)
+    swHi    := pivHi
+    swHiBar := bar_index - i_swingLen
+if not na(pivLo)
+    swLo    := pivLo
+    swLoBar := bar_index - i_swingLen
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CORE: MARKET STRUCTURE — BOS / CHOCH (LTF)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var int   msTrend   = 0
+var int   bosCount  = 0
+var float activeHi  = na
+var float activeLo  = na
+var bool  hiBroken  = true
+var bool  loBroken  = true
+
+if not na(pivHi)
+    activeHi := pivHi
+    hiBroken := false
+if not na(pivLo)
+    activeLo := pivLo
+    loBroken := false
+
+bullBreak = not hiBroken and not na(activeHi) and close > activeHi
+bearBreak = not loBroken and not na(activeLo) and close < activeLo
+
+bullBOS   = bullBreak and msTrend > 0
+bearBOS   = bearBreak and msTrend < 0
+bullCHOCH = bullBreak and msTrend <= 0
+bearCHOCH = bearBreak and msTrend >= 0
+
+if bullBreak
+    hiBroken := true
+    if msTrend <= 0
+        msTrend  := 1
+        bosCount := 1
+    else
+        bosCount += 1
+
+if bearBreak
+    loBroken := true
+    if msTrend >= 0
+        msTrend  := -1
+        bosCount := 1
+    else
+        bosCount += 1
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CORE: ORDER BLOCK DETECTION (LTF)
+// ══════════════════════════════════════════════════════════════════════════════
+
+if bullBOS or bullCHOCH
+    [t, b, barIdx] = findLastOpposite(1, i_swingLen * 2)
+    if not na(t)
+        obZones.push(Zone.new(top=t, bottom=b, leftBar=barIdx, dir=1, ztype="ob"))
+
+if bearBOS or bearCHOCH
+    [t, b, barIdx] = findLastOpposite(-1, i_swingLen * 2)
+    if not na(t)
+        obZones.push(Zone.new(top=t, bottom=b, leftBar=barIdx, dir=-1, ztype="ob"))
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CORE: SUPPLY / DEMAND ZONES (LTF)
+// ══════════════════════════════════════════════════════════════════════════════
+
+isLargeCandle = not na(atr14) and math.abs(close - open) > atr14 * i_atrMult
+sm1 = not na(atr14) and math.abs(close[1] - open[1]) < atr14 * 0.5
+sm2 = not na(atr14) and math.abs(close[2] - open[2]) < atr14 * 0.5
+
+if isLargeCandle and close > open and sm1 and sm2
+    sdZones.push(Zone.new(
+      top=math.max(high[1], high[2]), bottom=math.min(low[1], low[2]),
+      leftBar=bar_index - 2, dir=1, ztype="sd"))
+
+if isLargeCandle and close < open and sm1 and sm2
+    sdZones.push(Zone.new(
+      top=math.max(high[1], high[2]), bottom=math.min(low[1], low[2]),
+      leftBar=bar_index - 2, dir=-1, ztype="sd"))
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CORE: FAIR VALUE GAP DETECTION (LTF)
+// ══════════════════════════════════════════════════════════════════════════════
+
+hasBullFVG = low > high[2]
+hasBearFVG = high < low[2]
+
+if hasBullFVG
+    fvgZones.push(Zone.new(top=low, bottom=high[2], leftBar=bar_index - 1, dir=1, ztype="fvg"))
+
+if hasBearFVG
+    fvgZones.push(Zone.new(top=low[2], bottom=high, leftBar=bar_index - 1, dir=-1, ztype="fvg"))
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  ZONE MITIGATION — OB → BREAKER,  FVG → IFVG
+// ══════════════════════════════════════════════════════════════════════════════
+
+if obZones.size() > 0
+    for i = obZones.size() - 1 to 0
+        z = obZones.get(i)
+        if not z.mitigated
+            mitigated = (z.dir == 1 and mitLo < z.bottom) or (z.dir == -1 and mitHi > z.top)
+            if mitigated
+                z.mitigated := true
+                breakerZones.push(Zone.new(
+                  top=z.top, bottom=z.bottom, leftBar=bar_index, dir=-z.dir, ztype="breaker"))
+                latestBreakerTop   := z.top
+                latestBreakerBot   := z.bottom
+                latestBreakerDir   := -z.dir
+                totalBreakerCreated += 1
+
+if fvgZones.size() > 0
+    for i = fvgZones.size() - 1 to 0
+        z = fvgZones.get(i)
+        if not z.mitigated
+            mitigated = (z.dir == 1 and mitLo <= z.bottom) or (z.dir == -1 and mitHi >= z.top)
+            if mitigated
+                z.mitigated := true
+                ifvgZones.push(Zone.new(
+                  top=z.top, bottom=z.bottom, leftBar=bar_index, dir=-z.dir, ztype="ifvg"))
+                latestIfvgTop   := z.top
+                latestIfvgBot   := z.bottom
+                latestIfvgDir   := -z.dir
+                totalIfvgCreated += 1
+
+if sdZones.size() > 0
+    for i = sdZones.size() - 1 to 0
+        z = sdZones.get(i)
+        if not z.mitigated
+            if (z.dir == 1 and mitLo < z.bottom) or (z.dir == -1 and mitHi > z.top)
+                z.mitigated := true
+
+if breakerZones.size() > 0
+    for i = breakerZones.size() - 1 to 0
+        z = breakerZones.get(i)
+        if not z.mitigated
+            if (z.dir == 1 and mitLo < z.bottom) or (z.dir == -1 and mitHi > z.top)
+                z.mitigated := true
+
+if ifvgZones.size() > 0
+    for i = ifvgZones.size() - 1 to 0
+        z = ifvgZones.get(i)
+        if not z.mitigated
+            if (z.dir == 1 and mitLo < z.bottom) or (z.dir == -1 and mitHi > z.top)
+                z.mitigated := true
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CORE: LIQUIDITY — EQUAL HIGHS / LOWS & SWEEPS (LTF)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var array<float> liqHighLevels = array.new<float>()
+var array<float> liqLowLevels  = array.new<float>()
+
+tolerance = nz(atr14) * i_eqTol
+
+if not na(pivHi)
+    liqHighLevels.push(pivHi)
+    if liqHighLevels.size() > 50
+        liqHighLevels.shift()
+
+if not na(pivLo)
+    liqLowLevels.push(pivLo)
+    if liqLowLevels.size() > 50
+        liqLowLevels.shift()
+
+sweepUp = false
+sweepDn = false
+if liqHighLevels.size() > 0
+    for j = 0 to math.min(liqHighLevels.size() - 1, 10)
+        lvl = liqHighLevels.get(j)
+        if high > lvl and close <= lvl
+            sweepUp := true
+            break
+
+if liqLowLevels.size() > 0
+    for j = 0 to math.min(liqLowLevels.size() - 1, 10)
+        lvl = liqLowLevels.get(j)
+        if low < lvl and close >= lvl
+            sweepDn := true
+            break
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  HTF ANALYSIS FUNCTION
+// ══════════════════════════════════════════════════════════════════════════════
+
+htfCalc() =>
+    _ph = ta.pivothigh(high, i_swingLen, i_swingLen)
+    _pl = ta.pivotlow(low, i_swingLen, i_swingLen)
+
+    var float _sh   = na
+    var float _sl   = na
+    var int   _tr   = 0
+    var int   _bc   = 0
+    var float _ah   = na
+    var float _al   = na
+    var bool  _hb   = true
+    var bool  _lb   = true
+
+    if not na(_ph)
+        _sh := _ph
+        _ah := _ph
+        _hb := false
+    if not na(_pl)
+        _sl := _pl
+        _al := _pl
+        _lb := false
+
+    _bullBk = not _hb and not na(_ah) and close > _ah
+    _bearBk = not _lb and not na(_al) and close < _al
+
+    _bBOS = _bullBk and _tr > 0
+    _sBOS = _bearBk and _tr < 0
+    _bCH  = _bullBk and _tr <= 0
+    _sCH  = _bearBk and _tr >= 0
+
+    if _bullBk
+        _hb := true
+        if _tr <= 0
+            _tr := 1
+            _bc := 1
+        else
+            _bc += 1
+    if _bearBk
+        _lb := true
+        if _tr >= 0
+            _tr := -1
+            _bc := 1
+        else
+            _bc += 1
+
+    var float _obT = na
+    var float _obB = na
+    var int   _obD = 0
+    if _bBOS or _bCH
+        for i = 1 to i_swingLen * 2
+            if close[i] < open[i]
+                _obT := high[i]
+                _obB := low[i]
+                _obD := 1
+                break
+    if _sBOS or _sCH
+        for i = 1 to i_swingLen * 2
+            if close[i] > open[i]
+                _obT := high[i]
+                _obB := low[i]
+                _obD := -1
+                break
+
+    var float _fT = na
+    var float _fB = na
+    var int   _fD = 0
+    if low > high[2]
+        _fT := low
+        _fB := high[2]
+        _fD := 1
+    if high < low[2]
+        _fT := low[2]
+        _fB := high
+        _fD := -1
+
+    _atr = ta.atr(14)
+    var float _sdT = na
+    var float _sdB = na
+    var int   _sdD = 0
+    _lg  = not na(_atr) and math.abs(close - open) > _atr * i_atrMult
+    _sm1 = not na(_atr) and math.abs(close[1] - open[1]) < _atr * 0.5
+    _sm2 = not na(_atr) and math.abs(close[2] - open[2]) < _atr * 0.5
+    if _lg and close > open and _sm1 and _sm2
+        _sdT := math.max(high[1], high[2])
+        _sdB := math.min(low[1], low[2])
+        _sdD := 1
+    if _lg and close < open and _sm1 and _sm2
+        _sdT := math.max(high[1], high[2])
+        _sdB := math.min(low[1], low[2])
+        _sdD := -1
+
+    _swUp = not _hb and not na(_ah) and high > _ah and close <= _ah
+    _swDn = not _lb and not na(_al) and low  < _al and close >= _al
+
+    [_tr, _bc, _bBOS, _sBOS, _bCH, _sCH, _sh, _sl,
+     _obT, _obB, _obD,
+     _fT, _fB, _fD,
+     _sdT, _sdB, _sdD,
+     _swUp, _swDn]
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  HTF DATA VIA request.security()
+// ══════════════════════════════════════════════════════════════════════════════
+
+[htfTrend, htfBosCount, htfBullBOS, htfBearBOS, htfBullCHOCH, htfBearCHOCH,
+ htfSwHi, htfSwLo,
+ htfOBTop, htfOBBot, htfOBDir,
+ htfFVGTop, htfFVGBot, htfFVGDir,
+ htfSDTop, htfSDBot, htfSDDir,
+ htfSweepUp, htfSweepDn] = request.security(syminfo.tickerid, i_htf, htfCalc())
+
+htfSweepUpEdge   = htfSweepUp   and not htfSweepUp[1]
+htfSweepDnEdge   = htfSweepDn   and not htfSweepDn[1]
+htfBullBOSEdge   = htfBullBOS   and not htfBullBOS[1]
+htfBearBOSEdge   = htfBearBOS   and not htfBearBOS[1]
+htfBullCHOCHEdge = htfBullCHOCH and not htfBullCHOCH[1]
+htfBearCHOCHEdge = htfBearCHOCH and not htfBearCHOCH[1]
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  STRATEGY STATE MACHINES
+// ══════════════════════════════════════════════════════════════════════════════
+
+var bool  entrySignal = false
+var float entryPrice  = na
+var float slPrice     = na
+var float tpPrice     = na
+var int   entryDir    = 0
+var int   setupState  = 0
+var string setupLabel = "Scanning"
+
+entrySignal := false
+
+// ─── Strategy 1: Liquidity Sweep + OB + IFVG ────────────────────────────────
+
+var int   s1Dir        = 0
+var float s1ZoneTop    = na
+var float s1ZoneBot    = na
+var float s1SweepLvl   = na
+var int   s1ChochBar   = 0
+var int   s1IfvgSnap   = 0
+
+if i_strategy == StrategyMode.liqSweepOB
+    if setupState == 0
+        if htfSweepDnEdge
+            setupState := 1
+            s1Dir      := 1
+            s1SweepLvl := htfSwLo
+        else if htfSweepUpEdge
+            setupState := 1
+            s1Dir      := -1
+            s1SweepLvl := htfSwHi
+
+    if setupState == 1
+        setupLabel := "Sweep → Wait BOS"
+        advanced   = false
+        if s1Dir == 1 and (htfBullBOSEdge or htfBullCHOCHEdge)
+            advanced := true
+        if s1Dir == -1 and (htfBearBOSEdge or htfBearCHOCHEdge)
+            advanced := true
+        if advanced and not na(htfOBTop)
+            setupState := 2
+            s1ZoneTop  := htfOBTop
+            s1ZoneBot  := htfOBBot
+        if s1Dir == 1  and (htfBearBOSEdge or htfBearCHOCHEdge)
+            setupState := 0
+        if s1Dir == -1 and (htfBullBOSEdge or htfBullCHOCHEdge)
+            setupState := 0
+
+    if setupState == 2
+        setupLabel := "OB Active → Wait Pullback"
+        if priceInZone(s1ZoneTop, s1ZoneBot)
+            setupState := 3
+
+    if setupState == 3
+        setupLabel := "In Zone → Wait CHOCH"
+        if s1Dir == 1 and bullCHOCH
+            setupState := 4
+            s1ChochBar := bar_index
+            s1IfvgSnap := totalIfvgCreated
+        if s1Dir == -1 and bearCHOCH
+            setupState := 4
+            s1ChochBar := bar_index
+            s1IfvgSnap := totalIfvgCreated
+        if not priceInZone(s1ZoneTop + nz(atr14) * 0.5, s1ZoneBot - nz(atr14) * 0.5)
+            setupState := 2
+
+    if setupState == 4
+        setupLabel := "Confirmed → Wait IFVG"
+        if totalIfvgCreated > s1IfvgSnap and latestIfvgDir == s1Dir
+            entrySignal := true
+            entryDir    := s1Dir
+            entryPrice  := i_entryType == "Market" ? close :
+              (s1Dir == 1 ? latestIfvgTop : latestIfvgBot)
+            slPrice     := s1Dir == 1 ?
+              math.min(s1ZoneBot, nz(s1SweepLvl)) - nz(atr14) * 0.3 :
+              math.max(s1ZoneTop, nz(s1SweepLvl)) + nz(atr14) * 0.3
+            tpPrice     := s1Dir == 1 ? htfSwHi : htfSwLo
+            setupState  := 0
+        if bar_index - s1ChochBar > 50
+            setupState := 0
+
+// ─── Strategy 2: Trend + S/D + Breaker Block ────────────────────────────────
+
+var int   s2Dir         = 0
+var float s2ZoneTop     = na
+var float s2ZoneBot     = na
+var int   s2ChochBar    = 0
+var int   s2BrkSnap     = 0
+
+if i_strategy == StrategyMode.trendSD
+    if setupState == 0
+        if htfBosCount >= 2
+            setupState := 1
+            s2Dir      := htfTrend
+
+    if setupState == 1
+        setupLabel := "Trend OK → Wait S/D Zone"
+        if not na(htfSDTop) and htfSDDir == s2Dir
+            s2ZoneTop  := htfSDTop
+            s2ZoneBot  := htfSDBot
+            setupState := 2
+        if htfBosCount < 2 or htfTrend != s2Dir
+            setupState := 0
+
+    if setupState == 2
+        setupLabel := "S/D Active → Wait Pullback"
+        if priceInZone(s2ZoneTop, s2ZoneBot)
+            setupState := 3
+
+    if setupState == 3
+        setupLabel := "In Zone → Wait CHOCH"
+        if s2Dir == 1 and bullCHOCH
+            setupState  := 4
+            s2ChochBar  := bar_index
+            s2BrkSnap   := totalBreakerCreated
+        if s2Dir == -1 and bearCHOCH
+            setupState  := 4
+            s2ChochBar  := bar_index
+            s2BrkSnap   := totalBreakerCreated
+        if not priceInZone(s2ZoneTop + nz(atr14) * 0.5, s2ZoneBot - nz(atr14) * 0.5)
+            setupState := 2
+
+    if setupState == 4
+        setupLabel := "Confirmed → Wait Breaker"
+        if totalBreakerCreated > s2BrkSnap and latestBreakerDir == s2Dir
+            entrySignal := true
+            entryDir    := s2Dir
+            entryPrice  := i_entryType == "Market" ? close :
+              (s2Dir == 1 ? latestBreakerBot : latestBreakerTop)
+            slPrice     := s2Dir == 1 ?
+              s2ZoneBot - nz(atr14) * 0.3 :
+              s2ZoneTop + nz(atr14) * 0.3
+            tpPrice     := s2Dir == 1 ? htfSwHi : htfSwLo
+            setupState  := 0
+        if bar_index - s2ChochBar > 50
+            setupState := 0
+
+// ─── Strategy 3: CHOCH + FVG + IFVG ─────────────────────────────────────────
+
+var int   s3Dir         = 0
+var int   s3PrevTrend   = 0
+var float s3ZoneTop     = na
+var float s3ZoneBot     = na
+var int   s3IfvgSnap    = 0
+
+if i_strategy == StrategyMode.chochFVG
+    if setupState == 0
+        if htfBosCount >= 3
+            setupState  := 1
+            s3PrevTrend := htfTrend
+
+    if setupState == 1
+        setupLabel := "Strong Trend → Wait CHOCH"
+        advanced = false
+        if s3PrevTrend == 1 and htfBearCHOCHEdge
+            s3Dir    := -1
+            advanced := true
+        if s3PrevTrend == -1 and htfBullCHOCHEdge
+            s3Dir    := 1
+            advanced := true
+        if advanced and not na(htfFVGTop)
+            setupState := 2
+            s3ZoneTop  := htfFVGTop
+            s3ZoneBot  := htfFVGBot
+
+    if setupState == 2
+        setupLabel := "FVG Active → Wait Pullback"
+        if priceInZone(s3ZoneTop, s3ZoneBot)
+            setupState := 3
+
+    if setupState == 3
+        setupLabel := "In FVG → Wait Rejection"
+        rejBull = bullCHOCH or (close > open and not na(atr14) and
+          math.abs(close - open) > atr14 * 1.0)
+        rejBear = bearCHOCH or (close < open and not na(atr14) and
+          math.abs(close - open) > atr14 * 1.0)
+        if s3Dir == 1 and rejBull
+            setupState := 4
+            s3IfvgSnap := totalIfvgCreated
+        if s3Dir == -1 and rejBear
+            setupState := 4
+            s3IfvgSnap := totalIfvgCreated
+        if not priceInZone(s3ZoneTop + nz(atr14) * 0.5, s3ZoneBot - nz(atr14) * 0.5)
+            setupState := 2
+
+    if setupState == 4
+        setupLabel := "Rejected → Wait IFVG"
+        if totalIfvgCreated > s3IfvgSnap and latestIfvgDir == s3Dir
+            entrySignal := true
+            entryDir    := s3Dir
+            entryPrice  := i_entryType == "Market" ? close :
+              (s3Dir == 1 ? latestIfvgTop : latestIfvgBot)
+            slPrice     := s3Dir == 1 ?
+              s3ZoneBot - nz(atr14) * 0.3 :
+              s3ZoneTop + nz(atr14) * 0.3
+            tpPrice     := s3Dir == 1 ? htfSwHi : htfSwLo
+            setupState  := 0
+
+if setupState == 0
+    setupLabel := "Scanning"
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  STRATEGY EXECUTION
+// ══════════════════════════════════════════════════════════════════════════════
+
+canTrade = strategy.opentrades < i_maxTrades
+
+if entrySignal and canTrade
+    riskPerTrade = strategy.equity * i_riskPct / 100.0
+    slDist       = math.abs(entryPrice - slPrice)
+    qty          = slDist > 0 ? riskPerTrade / slDist : 0.0
+
+    if entryDir == 1
+        if i_entryType == "Market"
+            strategy.entry("Long", strategy.long, qty=qty)
+        else
+            strategy.entry("Long", strategy.long, qty=qty, limit=entryPrice)
+        strategy.exit("Long Exit", "Long", stop=slPrice, limit=tpPrice)
+    else
+        if i_entryType == "Market"
+            strategy.entry("Short", strategy.short, qty=qty)
+        else
+            strategy.entry("Short", strategy.short, qty=qty, limit=entryPrice)
+        strategy.exit("Short Exit", "Short", stop=slPrice, limit=tpPrice)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  ZONE CLEANUP
+// ══════════════════════════════════════════════════════════════════════════════
+
+obZones.trimOld(i_maxZones * 2)
+sdZones.trimOld(i_maxZones * 2)
+fvgZones.trimOld(i_maxZones * 2)
+ifvgZones.trimOld(i_maxZones)
+breakerZones.trimOld(i_maxZones)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  VISUALS: ZONE BOXES
+// ══════════════════════════════════════════════════════════════════════════════
+
+renderZone(array<Zone> zones, bool show, color bullClr, color bearClr, string lbl) =>
+    if show and zones.size() > 0
+        count = 0
+        for i = zones.size() - 1 to 0
+            if count >= i_maxZones
+                break
+            z = zones.get(i)
+            clr = z.mitigated ? C_MITIGATED : (z.dir == 1 ? bullClr : bearClr)
+            borderClr = z.mitigated ? C_MITIGATED : color.new(z.dir == 1 ? bullClr : bearClr, 40)
+            if na(z.bx)
+                z.bx := box.new(z.leftBar, z.top, bar_index, z.bottom,
+                  border_color=borderClr, bgcolor=clr,
+                  text=lbl, text_color=borderClr,
+                  text_halign=text.align_right, text_size=size.tiny)
+            else
+                box.set_right(z.bx, bar_index)
+                box.set_bgcolor(z.bx, clr)
+                box.set_border_color(z.bx, borderClr)
+            if not z.mitigated
+                count += 1
+
+renderZone(obZones,      i_showOB,      C_OB_BULL,   C_OB_BEAR,   "OB")
+renderZone(sdZones,      i_showSD,      C_SD_BULL,   C_SD_BEAR,   "S/D")
+renderZone(fvgZones,     i_showFVG,     C_FVG_BULL,  C_FVG_BEAR,  "FVG")
+renderZone(ifvgZones,    i_showIFVG,    C_IFVG_BULL, C_IFVG_BEAR, "IFVG")
+renderZone(breakerZones, i_showBreaker, C_BRK_BULL,  C_BRK_BEAR,  "BRK")
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  VISUALS: BOS / CHOCH LABELS
+// ══════════════════════════════════════════════════════════════════════════════
+
+if i_showBOS and bullBOS
+    label.new(bar_index, low, "BOS ↑", style=label.style_label_up,
+      color=color.new(color.teal, 80), textcolor=C_BOS_BULL, size=size.tiny)
+if i_showBOS and bearBOS
+    label.new(bar_index, high, "BOS ↓", style=label.style_label_down,
+      color=color.new(color.red, 80), textcolor=C_BOS_BEAR, size=size.tiny)
+if i_showCHOCH and bullCHOCH
+    label.new(bar_index, low, "CHOCH ↑", style=label.style_label_up,
+      color=color.new(color.yellow, 60), textcolor=C_CHOCH, size=size.small)
+if i_showCHOCH and bearCHOCH
+    label.new(bar_index, high, "CHOCH ↓", style=label.style_label_down,
+      color=color.new(color.yellow, 60), textcolor=C_CHOCH, size=size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  DASHBOARD
+// ══════════════════════════════════════════════════════════════════════════════
+
+var table dash = table.new(position.top_right, 2, 8,
+  bgcolor=C_DASH_BG, border_color=color.new(color.gray, 70), border_width=1)
+
+if i_showDash and barstate.islast
+    stratStr = switch i_strategy
+        StrategyMode.liqSweepOB => "Sweep+OB+IFVG"
+        StrategyMode.trendSD    => "Trend+S/D+BRK"
+        StrategyMode.chochFVG   => "CHOCH+FVG+IFVG"
+
+    htfTrendStr = htfTrend == 1 ? "BULLISH ▲" : htfTrend == -1 ? "BEARISH ▼" : "—"
+    htfTrendClr = htfTrend == 1 ? color.teal : htfTrend == -1 ? color.red : color.gray
+    ltfTrendStr = msTrend == 1 ? "BULLISH ▲" : msTrend == -1 ? "BEARISH ▼" : "—"
+    ltfTrendClr = msTrend == 1 ? color.teal : msTrend == -1 ? color.red : color.gray
+    stateClr    = setupState >= 4 ? color.lime :
+      setupState >= 2 ? color.yellow : color.gray
+
+    table.cell(dash, 0, 0, "STRATEGY",  text_color=color.white,  bgcolor=C_DASH_HDR, text_size=size.small)
+    table.cell(dash, 1, 0, stratStr,    text_color=color.white,  bgcolor=C_DASH_HDR, text_size=size.small)
+    table.cell(dash, 0, 1, "HTF",       text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 1, i_htf,       text_color=color.silver, text_size=size.small)
+    table.cell(dash, 0, 2, "HTF Trend", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 2, htfTrendStr, text_color=htfTrendClr,  text_size=size.small)
+    table.cell(dash, 0, 3, "HTF BOS#",  text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 3, str.tostring(htfBosCount), text_color=color.white, text_size=size.small)
+    table.cell(dash, 0, 4, "LTF Trend", text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 4, ltfTrendStr, text_color=ltfTrendClr,  text_size=size.small)
+    table.cell(dash, 0, 5, "Setup",     text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 5, setupLabel,  text_color=stateClr,     text_size=size.small)
+    table.cell(dash, 0, 6, "Trades",    text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 6, str.tostring(strategy.opentrades) + "/" + str.tostring(i_maxTrades),
+      text_color=color.white, text_size=size.small)
+    table.cell(dash, 0, 7, "P&L",       text_color=color.silver, text_size=size.small)
+    table.cell(dash, 1, 7, str.tostring(strategy.netprofit, "#.##"),
+      text_color=strategy.netprofit >= 0 ? color.lime : color.red, text_size=size.small)
